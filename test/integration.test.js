@@ -184,3 +184,31 @@ test('el administrador global elimina una cuenta sin movimientos y bloquea roles
   assert.equal((await call('DELETE', `/platform/accounts/${personal.id}`, null, S.ROOT)).status, 200);
   assert.equal((await call('POST', '/auth/login', { email: 'dni@test.pe', password: 'Clave-segura-1' })).status, 401);
 });
+
+test('mejoras P1-P3: alta de tienda por SUPERADMIN, giros completos, USD, 7 decimales y días al corte', async () => {
+  const saStore = await call('POST', '/platform/stores', {
+    tipoDocumento: 'RUC', documento: '20555666777', dniPersonal: '70123456',
+    nombre: 'Frutería El Sol', giro: 'Frutería', email: 'fruteria@test.pe', password: 'Clave-segura-9',
+  }, S.ROOT);
+  assert.equal(saStore.status, 201);
+  const frutLogin = await call('POST', '/auth/login', { email: 'fruteria@test.pe', password: 'Clave-segura-9' });
+  assert.equal(frutLogin.status, 200);
+  const FRUT = frutLogin.body.token;
+  const cUsd = await call('POST', '/customers', customer('77777777', {
+    lmc: 2000, moneda: 'USD', tipoTasa: 'TNA', tasa: 36, capitalizacion: 1, diaCorte: 20, diaPago: 26,
+  }), FRUT);
+  assert.equal(cUsd.status, 201);
+  assert.equal((await call('POST', '/auth/set-password', { token: cUsd.body.setupToken, password: 'Clave-usd-99' })).status, 200);
+  assert.equal((await call('POST', '/auth/customer-login', { nombreNegocio: '20555666777', dni: '77777777', password: 'Clave-usd-99' })).status, 200);
+  const pPen = await call('POST', '/products', { nombre: 'Manzana', moneda: 'PEN', precioContado: 10, precioLista: 12 }, FRUT);
+  const pUsd = await call('POST', '/products', { nombre: 'Caja Importada', moneda: 'USD', precioContado: 100, precioLista: 120 }, FRUT);
+  assert.equal((await call('POST', '/sales/preview', { customerId: cUsd.body.id, productId: pPen.body.id, fechaCompra: '2026-09-05', plazo: 1, cantidad: 1 }, FRUT)).status, 400);
+  const overLmc = await call('POST', '/sales/preview', { customerId: cUsd.body.id, productId: pUsd.body.id, fechaCompra: '2026-09-05', plazo: 1, cantidad: 20 }, FRUT);
+  assert.equal(overLmc.status, 422); assert.match(overLmc.body.error, /USD 2000\.00/);
+  const prevUsd = await call('POST', '/sales/preview', { customerId: cUsd.body.id, productId: pUsd.body.id, fechaCompra: '2026-09-05', plazo: 1, cantidad: 1 }, FRUT);
+  assert.equal(prevUsd.body.tasas.teaPct, '43.3071610');
+  assert.equal((await call('POST', '/sales', { customerId: cUsd.body.id, productId: pUsd.body.id, fechaCompra: '2026-09-05', plazo: 1, cantidad: 1 }, FRUT)).status, 201);
+  const stCutoff = await call('GET', `/statement/${cUsd.body.id}?fecha=2026-09-20`, null, FRUT);
+  assert.equal(stCutoff.body.detalle[0].diasTranscurridos, 21);
+  assert.equal(stCutoff.body.tasas.teaPct, '43.3071610');
+});

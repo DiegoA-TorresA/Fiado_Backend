@@ -6,6 +6,7 @@ const config = require('../config');
 const { wrap, auth } = require('../middleware');
 const V = require('../validate');
 const { issue } = require('../services/tokens');
+const { createStoreAccount } = require('./auth');
 
 const ADMIN = auth(['ADMIN']);
 const id = (v, n = 'id') => V.num(v, n, { min: 1, int: true });
@@ -54,6 +55,20 @@ r.get('/platform/stores', auth(['SUPERADMIN']), wrap(async (q, s) => {
      ORDER BY s.nombre_comercial`
   );
   s.json(rows);
+}));
+
+r.post('/platform/stores', auth(['SUPERADMIN']), wrap(async (q, s) => {
+  const result = await createStoreAccount(q.body);
+  s.status(201).json({
+    id: result.storeId,
+    userId: result.userId,
+    tipoDocumento: result.doc.tipo,
+    documento: result.doc.numero,
+    nombre: result.nombre,
+    giro: result.giro,
+    email: result.email,
+    status: 'ACTIVE',
+  });
 }));
 
 r.post('/platform/stores/:id/assume', auth(['SUPERADMIN']), wrap(async (q, s) => {
@@ -209,7 +224,7 @@ r.post('/customers', ADMIN, wrap(async (q, s) => {
   const b = q.body || {};
   const dni = V.str(b.dni, 'DNI', { re: /^\d{8}$/, msg: 'DNI debe tener 8 dígitos' });
   const nombre = V.str(b.nombre, 'nombre');
-  const lmc = V.num(b.lmc, 'LMC', { min: 0.01, max: 500 });
+  const lmc = V.num(b.lmc, 'LMC', { min: 0.01, max: 10000 });
   const corte = V.num(b.diaCorte, 'día de corte', { min: 1, max: 30, int: true });
   const pago = V.num(b.diaPago, 'día de pago', { min: corte, max: 30, int: true });
   const tipo = V.oneOf(b.tipoTasa, 'tipo de tasa', ['TEA', 'TNA']);
@@ -316,10 +331,11 @@ r.post('/products', ADMIN, wrap(async (q, s) => {
   if (typeof fin !== 'boolean' || typeof cuo !== 'boolean' || !(fin || cuo)) throw V.bad('Debe permitir al menos una modalidad');
   const opt = (v, name, max) => (v === undefined || v === null || String(v).trim() === '') ? null : V.str(v, name, { max });
   const unidad = V.oneOf(b.unidadMedida ?? 'unidad', 'unidad de medida', UNIDADES);
+  const moneda = V.oneOf(b.moneda ?? 'PEN', 'moneda', ['PEN', 'USD']);
   const { rows } = await db.query(
-    `INSERT INTO products (store_id, nombre, descripcion, marca, proveedor, unidad_medida, imagen_url, precio_contado, precio_lista, permite_fin_mes, permite_cuotas)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
-    [q.user.storeId, V.str(b.nombre, 'nombre', { max: 120 }), opt(b.descripcion, 'descripción', 255), opt(b.marca, 'marca', 80), opt(b.proveedor, 'proveedor', 120), unidad, img, contado, lista, fin, cuo]
+    `INSERT INTO products (store_id, nombre, descripcion, marca, proveedor, unidad_medida, imagen_url, moneda, precio_contado, precio_lista, permite_fin_mes, permite_cuotas)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+    [q.user.storeId, V.str(b.nombre, 'nombre', { max: 120 }), opt(b.descripcion, 'descripción', 255), opt(b.marca, 'marca', 80), opt(b.proveedor, 'proveedor', 120), unidad, img, moneda, contado, lista, fin, cuo]
   );
   s.status(201).json({ id: rows[0].id });
 }));

@@ -31,11 +31,11 @@ const sign = (u, role, customerId, tipoDocumento) => jwt.sign({
 
 const DUMMY = bcrypt.hashSync('dummy-password', 10);
 
-r.post('/register-store', wrap(async (q, s) => {
-  const b = q.body || {};
+async function createStoreAccount(body) {
+  const b = body || {};
   const doc = businessDocument(b.tipoDocumento, b.documento);
   const nombre = V.str(b.nombre, 'nombre', { max: 120 });
-  const giro = V.oneOf(b.giro, 'giro', ['Bodega', 'Carnicería', 'Peluquería', 'Bazar', 'Minimarket', 'Ferretería', 'Restaurante', 'Otro']);
+  const giro = V.oneOf(b.giro, 'giro', V.GIROS);
   const email = V.email(b.email);
   const password = V.password(b.password);
   const dniPersonal = doc.tipo === 'RUC'
@@ -59,10 +59,15 @@ r.post('/register-store', wrap(async (q, s) => {
        VALUES ($1, $2, $3, 'ADMIN', TRUE) RETURNING id`,
       [storeId, email, hash]
     );
-    return { userId: userRows[0].id, storeId };
+    return { userId: userRows[0].id, storeId, doc, nombre, giro, email };
   });
-  const token = sign({ id: result.userId, store_id: result.storeId }, 'ADMIN', null, doc.tipo);
-  s.status(201).json({ token, role: 'ADMIN', storeId: result.storeId, tipoDocumento: doc.tipo });
+  return result;
+}
+
+r.post('/register-store', wrap(async (q, s) => {
+  const result = await createStoreAccount(q.body);
+  const token = sign({ id: result.userId, store_id: result.storeId }, 'ADMIN', null, result.doc.tipo);
+  s.status(201).json({ token, role: 'ADMIN', storeId: result.storeId, tipoDocumento: result.doc.tipo });
 }));
 
 r.post('/login', limiter(), wrap(async (q, s) => {
@@ -101,7 +106,7 @@ r.post('/customer-login', limiter(), wrap(async (q, s) => {
   const { rows: users } = await db.query(
     `SELECT u.*, c.id AS customer_id, s.tipo_documento FROM customers c
      JOIN stores s ON s.id = c.store_id JOIN users u ON u.id = c.user_id
-     WHERE s.nombre_comercial = $1 AND c.dni = $2 AND u.active = TRUE AND s.status = 'ACTIVE'`,
+     WHERE (LOWER(s.nombre_comercial) = LOWER($1) OR s.documento = $1) AND c.dni = $2 AND u.active = TRUE AND s.status = 'ACTIVE'`,
     [nombreNegocio, dni]
   );
   const matches = [];
@@ -109,7 +114,7 @@ r.post('/customer-login', limiter(), wrap(async (q, s) => {
     if (await bcrypt.compare(password, user.password_hash || DUMMY) && user.password_hash) matches.push(user);
   }
   if (!matches.length) throw new V.HttpError(401, 'Credenciales inválidas');
-  if (matches.length > 1) throw new V.HttpError(409, 'Hay más de un negocio con esos datos. Contacta al negocio para verificar el nombre.');
+  if (matches.length > 1) throw new V.HttpError(409, 'Hay más de un negocio con esos datos. Ingresa el RUC o DNI del negocio.');
   const [user] = matches;
   s.json({
     token: sign(user, 'CLIENTE', user.customer_id, user.tipo_documento),
@@ -140,4 +145,5 @@ r.post('/set-password', limiter(), wrap(async (q, s) => {
   s.json({ ok: true });
 }));
 
+r.createStoreAccount = createStoreAccount;
 module.exports = r;

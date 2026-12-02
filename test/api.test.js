@@ -32,7 +32,7 @@ test('sin token, token inválido o firmado con otra clave → 401', async () => 
   assert.equal((await call('GET', '/customers', null, forged)).status, 401);
 });
 test('solo SUPERADMIN accede a las rutas globales', async () => {
-  for (const [method, endpoint] of [['GET', '/platform/stores'], ['GET', '/platform/accounts'], ['PATCH', '/platform/accounts/1'], ['DELETE', '/platform/accounts/1']]) {
+  for (const [method, endpoint] of [['GET', '/platform/stores'], ['POST', '/platform/stores'], ['GET', '/platform/accounts'], ['PATCH', '/platform/accounts/1'], ['DELETE', '/platform/accounts/1']]) {
     assert.equal((await call(method, endpoint, {}, client)).status, 403);
     assert.equal((await call(method, endpoint, {}, admin)).status, 403);
   }

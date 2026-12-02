@@ -38,9 +38,29 @@ async function seedAdminIfConfigured() {
   return true;
 }
 
+async function applyLiveMigrations() {
+  // Migraciones idempotentes sobre instalaciones ya existentes en Render PostgreSQL
+  await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS moneda VARCHAR(3) NOT NULL DEFAULT 'PEN'`);
+  await db.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_products_moneda') THEN
+        ALTER TABLE products ADD CONSTRAINT chk_products_moneda CHECK (moneda IN ('PEN', 'USD'));
+      END IF;
+      IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'customers_lmc_check') THEN
+        ALTER TABLE customers DROP CONSTRAINT customers_lmc_check;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_customers_lmc_v2') THEN
+        ALTER TABLE customers ADD CONSTRAINT chk_customers_lmc_v2 CHECK (lmc > 0 AND lmc <= 10000);
+      END IF;
+    END $$;
+  `);
+}
+
 async function initDb() {
   const schema = fs.readFileSync(path.join(__dirname, '..', 'schema.sql'), 'utf8');
   await db.query(schema);
+  await applyLiveMigrations();
   const seeded = await seedAdminIfConfigured();
   if (seeded) console.log('Base de datos verificada y administrador global configurado.');
   else console.log('Base de datos verificada (sin variables SUPERADMIN_* para autosiembra).');

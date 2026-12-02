@@ -1,11 +1,15 @@
+const D = require('decimal.js');
 const db = require('../db');
 const F = require('./finance');
 const { HttpError, today } = require('../validate');
 
+const fmtRate7 = rate => rate.times(100).toDecimalPlaces(7, D.ROUND_HALF_UP).toFixed(7);
+const currencySymbol = moneda => (moneda === 'USD' ? 'USD' : 'S/');
+
 const sel = `SELECT i.id, i.sale_id, i.n, i.due_date AS due, i.capital, i.interes,
   i.paid_mora, i.paid_interes, i.paid_capital,
-  s.fecha_compra AS "fechaCompra", s.monto AS "montoVenta", s.cantidad,
-  s.plazo AS "plazoTotal", p.nombre AS producto
+  s.fecha_compra AS "fechaCompra", s.fecha_pago_pactada AS "fechaPagoPactada",
+  s.monto AS "montoVenta", s.cantidad, s.plazo AS "plazoTotal", p.nombre AS producto
   FROM installments i
   JOIN sales s ON s.id = i.sale_id
   JOIN products p ON p.id = s.product_id
@@ -38,28 +42,45 @@ async function cotizarVenta(storeId, { customerId, productId, fechaCompra, plazo
   if (!c || !p) throw new HttpError(404, 'Cliente o producto no encontrado');
   if (!c.activo) throw new HttpError(409, 'El cliente está dado de baja; reactívalo para venderle al crédito');
   if (!p.activo) throw new HttpError(409, 'El producto está dado de baja');
+  const prodMoneda = p.moneda || 'PEN';
+  if (prodMoneda !== c.moneda) {
+    throw new HttpError(400, `La moneda del producto (${prodMoneda}) no coincide con la moneda del crédito del cliente (${c.moneda})`);
+  }
   if (!Number.isInteger(cantidad) || cantidad < 1 || cantidad > 9999) throw new HttpError(400, 'La cantidad debe ser un entero entre 1 y 9999');
   if (plazo > c.plazo_max) throw new HttpError(400, `Plazo máximo del cliente: ${c.plazo_max} meses`);
   if ((plazo === 1 && !p.permite_fin_mes) || (plazo > 1 && !p.permite_cuotas)) throw new HttpError(400, 'Modalidad no permitida para este producto');
 
   const disponible = F.r2(Number(c.lmc) - await creditoUsado(c.id, conn));
   const monto = F.r2(Number(p.precio_lista) * cantidad);
-  if (monto > disponible) throw new HttpError(422, `Excede la línea disponible (S/ ${disponible.toFixed(2)})`);
+  if (monto > disponible) {
+    throw new HttpError(422, `Excede la línea disponible (${currencySymbol(c.moneda)} ${disponible.toFixed(2)})`);
+  }
 
+  const capDias = Number(c.capitalizacion) || 1;
   const pagoDate = F.fechaPagoPactada(fechaCompra, c.dia_corte, c.dia_pago);
+  const daysToPayment = Math.max(0, F.days360(fechaCompra, pagoDate));
+  const rComp = F.rates(c.tipo_tasa, c.tasa, capDias);
+  const deudaCapitalizada = plazo > 1
+    ? F.r2(new D(monto).times(new D(1).plus(rComp.ted).pow(daysToPayment)))
+    : monto;
   const rows = F.buildSchedule({
     monto, compra: fechaCompra, pagoDate, plazo, tipo: c.tipo_tasa, tasa: c.tasa,
-    diaPago: c.dia_pago, capDias: c.capitalizacion,
+    diaPago: c.dia_pago, capDias,
   });
 
   return {
     customerId: c.id, customerName: c.nombre, currency: c.moneda, line: Number(c.lmc),
     available: disponible, remainingAvailable: F.r2(disponible - monto),
     productId: p.id, productName: p.nombre, unitPrice: Number(p.precio_lista), quantity: cantidad,
-    amount: monto, date: fechaCompra, paymentDate: pagoDate, daysToPayment: F.days360(fechaCompra, pagoDate),
+    amount: monto, deudaCapitalizada, date: fechaCompra, paymentDate: pagoDate, daysToPayment,
     term: plazo, interest: F.r2(rows.reduce((sum, row) => sum + row.interes, 0)),
     total: F.r2(rows.reduce((sum, row) => sum + row.total, 0)),
-    firstPayment: rows[0].total, firstDue: rows[0].due, schedule: rows,
+    firstPayment: rows[0].total, firstDue: rows[0].due,
+    tasas: {
+      tipo: c.tipo_tasa, pactada: Number(c.tasa), capitalizacion: capDias,
+      teaPct: fmtRate7(rComp.tea), temPct: fmtRate7(rComp.tem), tedPct: fmtRate7(rComp.ted),
+    },
+    schedule: rows,
   };
 }
 
@@ -82,7 +103,7 @@ async function registrarVenta(storeId, { customerId, productId, fechaCompra, pla
   });
 }
 
-const opcionesMora = c => ({ tipoMora: c.tipo_tasa_mora || 'TEA', capDias: c.capitalizacion || 1 });
+const opcionesMora = c => ({ tipoMora: c.tipo_tasa_mora || 'TEA', capDias: Number(c.capitalizacion) || 1 });
 const sum = (rows, key) => F.r2(rows.reduce((a, x) => a + Number(x[key]), 0));
 
 function liquidarCiclo(c, cuotas, efectiva, pago = 0) {
@@ -98,11 +119,18 @@ async function estadoCuenta(storeId, customerId, efectiva, pago = 0) {
   if (!c) throw new HttpError(404, 'Cliente no encontrado');
   const { rows: cuotas } = await db.query(sel, [customerId]);
   const { ciclo, det: base, delCiclo, totalCiclo } = liquidarCiclo(c, cuotas, efectiva, pago);
+  const capDias = Number(c.capitalizacion) || 1;
+  const rComp = F.rates(c.tipo_tasa, c.tasa, capDias);
+  const rMora = F.rates(c.tipo_tasa_mora || 'TEA', c.tasa_mora, capDias);
+  const tedMoraPct = fmtRate7(rMora.ted);
+
   const det = base
     .map(row => ({
       ...row,
       delCiclo: String(row.due).slice(0, 10) <= ciclo.pago,
-      diasTranscurridos: Math.max(0, F.days360(row.fechaCompra, String(row.due).slice(0, 10) < efectiva ? row.due : efectiva)),
+      // Días comerciales 30/360 entre la fecha de compra y la fecha de vencimiento pactada (coherente con el interés programado)
+      diasTranscurridos: Math.max(0, F.days360(row.fechaCompra, row.due)),
+      diasGracia: row.plazoTotal > 1 ? Math.max(0, F.days360(row.fechaCompra, row.fechaPagoPactada)) : 0,
       montoCuota: F.r2(Number(row.capital) + Number(row.interes)),
     }))
     .sort((a, b) => String(a.fechaCompra).localeCompare(String(b.fechaCompra)) || a.sale_id - b.sale_id || a.n - b.n);
@@ -110,12 +138,18 @@ async function estadoCuenta(storeId, customerId, efectiva, pago = 0) {
   const itemsMora = det.filter(row => row.mora > 0).map(row => ({
     concepto: 'Intereses por mora', saleId: row.sale_id, cuota: row.n, producto: row.producto, vencimiento: row.due,
     diasMora: row.diasMora, base: F.r2(Number(row.pendInteres) + Number(row.pendCapital)), mora: row.mora,
-    tasa: Number(c.tasa_mora), tipoTasa: c.tipo_tasa_mora || 'TEA',
+    tasa: Number(c.tasa_mora), tipoTasa: c.tipo_tasa_mora || 'TEA', tedMoraPct,
   }));
   const totalRestante = sum(det, 'totalExigible');
 
   return {
     cliente: { nombre: c.nombre, lmc: Number(c.lmc), moneda: c.moneda, activo: !!c.activo, disponible: F.r2(Number(c.lmc) - await creditoUsado(c.id)) },
+    tasas: {
+      tipo: c.tipo_tasa, pactada: Number(c.tasa), capitalizacion: capDias,
+      teaPct: fmtRate7(rComp.tea), temPct: fmtRate7(rComp.tem), tedPct: fmtRate7(rComp.ted),
+      tipoMora: c.tipo_tasa_mora || 'TEA', pactadaMora: Number(c.tasa_mora),
+      teaMoraPct: fmtRate7(rMora.tea), tedMoraPct,
+    },
     fechaEfectiva: efectiva, vistaPrevia: pago > 0, fechaCorteReporte: ciclo.corte, fechaPagoCiclo: ciclo.pago,
     detalle: det, itemsMora,
     totales: {

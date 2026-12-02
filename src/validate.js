@@ -1,5 +1,10 @@
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = m => new HttpError(400, m);
+const GIROS = [
+  'Bodega', 'Supermercado de barrio', 'Minimarket', 'Frutería', 'Carnicería',
+  'Pollería', 'Pescadería', 'Panadería', 'Bazar', 'Licorería',
+  'Peluquería', 'Spa', 'Ferretería', 'Restaurante', 'Otro',
+];
 const num = (v, name, { min = -Infinity, max = Infinity, int = false } = {}) => {
   if (typeof v === 'string' && v.trim() !== '') v = Number(v);
   if (typeof v !== 'number' || !Number.isFinite(v)) throw bad(`${name} debe ser un número válido`);
@@ -15,4 +20,4 @@ const email = v => str(v, 'email', { max: 120, re: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
 const password = (v, dni) => { const p = str(v, 'contraseña', { min: 8, max: 72, msg: 'La contraseña debe tener entre 8 y 72 caracteres' });
   if (dni && p.includes(dni)) throw bad('La contraseña no puede contener el DNI'); return p; };
 const today = () => new Date(Date.now() - 5 * 3600e3).toISOString().slice(0, 10); // hora de Lima (UTC-5)
-module.exports = { HttpError, bad, num, str, date, oneOf, email, password, today };
+module.exports = { HttpError, bad, GIROS, num, str, date, oneOf, email, password, today };
