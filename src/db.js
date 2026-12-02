@@ -1,6 +1,26 @@
-const { db: c } = require('./config');
-const pool = require('mysql2/promise').createPool({ host: c.host, port: c.port, user: c.user, password: c.pass, database: c.name,
-  dateStrings: true, decimalNumbers: true, connectionLimit: 10 });
-pool.tx = async fn => { const k = await pool.getConnection();
-  try { await k.beginTransaction(); const r = await fn(k); await k.commit(); return r; } catch (e) { await k.rollback(); throw e; } finally { k.release(); } };
+const { Pool, types } = require('pg');
+const { db: cfg } = require('./config');
+
+// Mantener DATE como texto 'AAAA-MM-DD' y NUMERIC/BIGINT como números JS
+types.setTypeParser(1082, val => val);
+types.setTypeParser(1700, val => (val === null ? null : Number(val)));
+types.setTypeParser(20, val => (val === null ? null : Number(val)));
+
+const pool = new Pool({ ...cfg, max: 10 });
+
+pool.tx = async fn => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
 module.exports = pool;

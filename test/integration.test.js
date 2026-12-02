@@ -1,24 +1,49 @@
-// Requiere MySQL y una BD *_test: `npm run test:integration` usa .env.test y recrea la BD.
-const { test, before, after } = require('node:test'); const assert = require('node:assert/strict');
+// Requiere PostgreSQL y una BD *_test: `npm run test:integration` usa .env.test y recrea la BD.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
 assert.ok(/_test$/.test(process.env.DB_NAME || ''), 'Solo se ejecuta contra una BD *_test');
-const bcrypt = require('bcrypt'); const app = require('../src/app'); const db = require('../src/db'); const V = require('../src/validate');
-let srv, base; const S = {};
+const bcrypt = require('bcrypt');
+const app = require('../src/app');
+const db = require('../src/db');
+const V = require('../src/validate');
+
+let srv, base;
+const S = {};
+
 before(async () => {
   const hash = await bcrypt.hash('Platform-test-password-9', 4);
-  await db.query("INSERT INTO platform_admins(id,tipo_documento,documento,email,password_hash) VALUES(1,'DNI','87654321','platform@test.pe',?)", [hash]);
-  await new Promise(resolve => { srv = app.listen(0, () => { base = `http://127.0.0.1:${srv.address().port}/api`; resolve(); }); });
+  await db.query(
+    `INSERT INTO platform_admins (id, tipo_documento, documento, email, password_hash)
+     VALUES (1, 'DNI', '87654321', 'platform@test.pe', $1)`,
+    [hash]
+  );
+  await new Promise(resolve => {
+    srv = app.listen(0, () => {
+      base = `http://127.0.0.1:${srv.address().port}/api`;
+      resolve();
+    });
+  });
 });
-after(async () => { srv.close(); await db.end(); });
-const call = async (method, path, body, token) => {
-  const response = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-  body: body && method !== 'GET' ? JSON.stringify(body) : undefined });
+
+after(async () => {
+  srv.close();
+  await db.end();
+});
+
+const call = async (method, endpoint, body, token) => {
+  const response = await fetch(base + endpoint, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body && method !== 'GET' ? JSON.stringify(body) : undefined,
+  });
   return { status: response.status, body: await response.json().catch(() => null) };
 };
+
 const registration = (tipoDocumento, documento, email, extra = {}) => ({
   tipoDocumento, documento, nombre: `Negocio ${email}`, giro: 'Bodega', email,
   password: 'Clave-segura-1', ...(tipoDocumento === 'RUC' ? { dniPersonal: '12345678' } : {}), ...extra,
 });
+
 const customer = (dni, overrides = {}) => ({
   nombre: `Cliente ${dni}`, dni, lmc: 500, diaCorte: 30, diaPago: 30, tipoTasa: 'TEA',
   tasa: 60, tasaMora: 10, moneda: 'PEN', plazoMax: 3, ...overrides,
@@ -35,12 +60,14 @@ test('registro RUC y DNI crea cuentas activas con correo y contraseña', async (
   assert.equal((await call('POST', '/auth/register-store', registration('RUC', '20100000001', 'otra@test.pe'))).status, 409);
   assert.equal((await call('POST', '/auth/register-store', registration('RUC', '20100000002', 'ruc@test.pe'))).status, 409);
 });
+
 test('validaciones de registro requieren contraseña y DNI del titular con RUC', async () => {
   const valid = registration('RUC', '20100000003', 'valid@test.pe');
   for (const patch of [{ password: 'corta' }, { giro: 'No listado' }, { documento: '2010000000a' }, { dniPersonal: '1234567' }]) {
     assert.equal((await call('POST', '/auth/register-store', { ...valid, ...patch })).status, 400);
   }
 });
+
 test('el usuario comercial puede gestionar clientes, productos, ventas y cobros', async () => {
   const who = await call('GET', '/me', null, S.RUC);
   assert.equal(who.status, 200); assert.equal(who.body.email, 'ruc@test.pe'); assert.equal(who.body.ownerDni, '12345678');
@@ -91,6 +118,7 @@ test('el usuario comercial puede gestionar clientes, productos, ventas y cobros'
   assert.equal((await call('GET', '/statement/me', null, S.CLIENT)).status, 200);
   assert.equal((await call('POST', '/payments', { customerId: S.CUSTOMER, fecha: V.today(), monto: 1 }, S.CLIENT)).status, 403);
 });
+
 test('requisitos del enunciado: producto completo, bajas, listado del ciclo y sin pagos parciales', async () => {
   const full = await call('POST', '/products', { nombre: 'Aceite', descripcion: 'Botella 1 L', marca: 'Primor', proveedor: 'Alicorp',
     unidadMedida: 'litro', precioContado: 9, precioLista: 10 }, S.RUC);
@@ -100,9 +128,9 @@ test('requisitos del enunciado: producto completo, bajas, listado del ciclo y si
   assert.equal(listed.marca, 'Primor'); assert.equal(listed.unidad_medida, 'litro'); assert.equal(Boolean(listed.activo), true);
   assert.equal((await call('PATCH', `/products/${full.body.id}/estado`, { activo: false }, S.RUC)).status, 200);
   assert.equal((await call('POST', '/sales/preview', { customerId: S.CUSTOMER, productId: full.body.id, fechaCompra: V.today(), plazo: 1 }, S.RUC)).status, 409);
-  assert.equal((await call('DELETE', `/products/${S.PRODUCT}`, null, S.RUC)).status, 409);   // tiene ventas
+  assert.equal((await call('DELETE', `/products/${S.PRODUCT}`, null, S.RUC)).status, 409);
   assert.equal((await call('DELETE', `/products/${full.body.id}`, null, S.RUC)).status, 200);
-  // cliente con datos generales y mora nominal
+
   const nominal = await call('POST', '/customers', customer('44444444', { telefono: '987654321', direccion: 'Jr. Las Flores 123',
     tipoTasa: 'TNA', capitalizacion: 30, tipoTasaMora: 'TNA' }), S.RUC);
   assert.equal(nominal.status, 201);
@@ -111,16 +139,17 @@ test('requisitos del enunciado: producto completo, bajas, listado del ciclo y si
   assert.equal(row.telefono, '987654321'); assert.equal(Number(row.capitalizacion), 30); assert.equal(row.tipo_tasa_mora, 'TNA');
   assert.equal((await call('PATCH', `/customers/${nominal.body.id}/estado`, { activo: false }, S.RUC)).status, 200);
   assert.equal((await call('POST', '/sales/preview', { customerId: nominal.body.id, productId: S.PRODUCT, fechaCompra: V.today(), plazo: 1 }, S.RUC)).status, 409);
-  assert.equal((await call('DELETE', `/customers/${nominal.body.id}`, null, S.RUC)).status, 200);   // sin movimientos
-  // listado del ciclo y pago completo
+  assert.equal((await call('DELETE', `/customers/${nominal.body.id}`, null, S.RUC)).status, 200);
+
   const st = await call('GET', `/statement/${S.CUSTOMER}`, null, S.RUC);
   assert.equal(st.status, 200); assert.ok(st.body.fechaPagoCiclo); assert.ok(Array.isArray(st.body.itemsMora));
   const total = st.body.totales.totalFecha; assert.ok(total > 0);
   assert.equal((await call('POST', '/payments', { customerId: S.CUSTOMER, fecha: V.today(), monto: 1 }, S.RUC)).status, 422);
   assert.equal((await call('POST', '/payments', { customerId: S.CUSTOMER, fecha: V.today(), monto: total }, S.RUC)).status, 201);
   assert.equal((await call('GET', `/statement/${S.CUSTOMER}`, null, S.RUC)).body.totales.totalFecha, 0);
-  assert.equal((await call('DELETE', `/customers/${S.CUSTOMER}`, null, S.RUC)).status, 409);   // tiene historial
+  assert.equal((await call('DELETE', `/customers/${S.CUSTOMER}`, null, S.RUC)).status, 409);
 });
+
 test('el administrador global lista, desactiva y no puede borrar historiales financieros', async () => {
   const admin = await call('POST', '/auth/login', { email: 'platform@test.pe', password: 'Platform-test-password-9' });
   assert.equal(admin.status, 200); assert.equal(admin.body.role, 'SUPERADMIN'); S.ROOT = admin.body.token;
@@ -146,6 +175,7 @@ test('el administrador global lista, desactiva y no puede borrar historiales fin
   assert.equal(changed.status, 200);
   assert.equal((await call('POST', '/auth/login', { email: 'ruc@test.pe', password: 'Clave-segura-1' })).status, 200);
 });
+
 test('el administrador global elimina una cuenta sin movimientos y bloquea roles no autorizados', async () => {
   const accounts = await call('GET', '/platform/accounts', null, S.ROOT);
   const personal = accounts.body.find(account => account.email === 'dni@test.pe');
