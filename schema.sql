@@ -5,8 +5,11 @@ CREATE TABLE IF NOT EXISTS stores (
   tipo_documento VARCHAR(3) NOT NULL CHECK (tipo_documento IN ('DNI', 'RUC')),
   documento VARCHAR(11) NOT NULL,
   owner_dni CHAR(8) NULL,
+  owner_name VARCHAR(120) NULL,
   nombre_comercial VARCHAR(120) NOT NULL,
   giro VARCHAR(60) NOT NULL,
+  telefono VARCHAR(20) NULL,
+  direccion VARCHAR(160) NULL,
   contact_email VARCHAR(120) NULL,
   status VARCHAR(10) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('PENDING', 'ACTIVE', 'DISABLED')),
   CONSTRAINT uq_stores_documento UNIQUE (tipo_documento, documento)

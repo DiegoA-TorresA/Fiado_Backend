@@ -39,8 +39,11 @@ async function seedAdminIfConfigured() {
 }
 
 async function applyLiveMigrations() {
-  // Migraciones idempotentes sobre instalaciones ya existentes en Render PostgreSQL
+  // Migraciones idempotentes sobre instalaciones ya existentes en Render PostgreSQL y PGlite local
   await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS moneda VARCHAR(3) NOT NULL DEFAULT 'PEN'`);
+  await db.query(`ALTER TABLE stores ADD COLUMN IF NOT EXISTS owner_name VARCHAR(120) NULL`);
+  await db.query(`ALTER TABLE stores ADD COLUMN IF NOT EXISTS telefono VARCHAR(20) NULL`);
+  await db.query(`ALTER TABLE stores ADD COLUMN IF NOT EXISTS direccion VARCHAR(160) NULL`);
   await db.query(`
     DO $$
     BEGIN

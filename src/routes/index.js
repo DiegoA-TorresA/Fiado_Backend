@@ -12,6 +12,39 @@ const ADMIN = auth(['ADMIN']);
 const id = (v, n = 'id') => V.num(v, n, { min: 1, int: true });
 const UNIDADES = ['unidad', 'kg', 'g', 'litro', 'ml', 'paquete', 'caja', 'docena', 'servicio'];
 
+const slugFromName = nombre => {
+  const parts = String(nombre || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  return parts.slice(0, 2).join('.') || 'cliente';
+};
+
+async function buildClientUserEmail(conn, nombre, correo, storeId) {
+  const cleanEmail = correo ? correo.toLowerCase() : null;
+  const isAvailable = async candidate => {
+    const { rows: u } = await conn.query('SELECT 1 FROM users WHERE email = $1', [candidate]);
+    if (u.length) return false;
+    const { rows: pa } = await conn.query('SELECT 1 FROM platform_admins WHERE email = $1', [candidate]);
+    return pa.length === 0;
+  };
+  if (cleanEmail && await isAvailable(cleanEmail)) return cleanEmail;
+  const base = slugFromName(nombre);
+  const candidates = [`${base}@cliente.fiado.pe`, `${base}.tienda${storeId}@cliente.fiado.pe`];
+  for (const cand of candidates) {
+    if (await isAvailable(cand)) return cand;
+  }
+  for (let n = 2; n < 1000; n++) {
+    const cand = `${base}.${n}@cliente.fiado.pe`;
+    if (await isAvailable(cand)) return cand;
+  }
+  return `${base}.${Date.now()}@cliente.fiado.pe`;
+}
+
 r.get('/me', auth(['SUPERADMIN', 'ADMIN', 'CLIENTE']), wrap(async (q, s) => {
   if (q.user.role === 'SUPERADMIN') {
     const { rows } = await db.query('SELECT email, tipo_documento, documento FROM platform_admins WHERE id = $1', [q.user.id]);
@@ -32,33 +65,203 @@ r.get('/me', auth(['SUPERADMIN', 'ADMIN', 'CLIENTE']), wrap(async (q, s) => {
     });
   }
   const { rows } = await db.query(
-    `SELECT u.email, s.nombre_comercial, s.tipo_documento, s.documento, s.giro, s.owner_dni
-     FROM users u JOIN stores s ON s.id = u.store_id WHERE u.id = $1 AND s.id = $2`,
+    `SELECT u.email, s.nombre_comercial, s.tipo_documento, s.documento, s.giro, s.owner_dni,
+       c.nombre AS cliente_nombre, c.dni AS cliente_dni
+     FROM users u
+     JOIN stores s ON s.id = u.store_id
+     LEFT JOIN customers c ON c.user_id = u.id
+     WHERE u.id = $1 AND s.id = $2`,
     [q.user.id, q.user.storeId]
   );
   const u = rows[0];
   s.json({
     role: q.user.role, storeId: q.user.storeId, customerId: q.user.customerId,
+    nombre: q.user.role === 'CLIENTE' ? (u.cliente_nombre || u.email) : u.nombre_comercial,
     email: u.email, comercio: u.nombre_comercial, giro: u.giro, ownerDni: u.owner_dni,
-    tipoDocumento: u.tipo_documento, documento: u.documento,
+    tipoDocumento: q.user.role === 'CLIENTE' ? 'DNI' : u.tipo_documento,
+    documento: q.user.role === 'CLIENTE' ? (u.cliente_dni || u.documento) : u.documento,
   });
+}));
+
+r.get('/notifications', auth(['SUPERADMIN', 'ADMIN', 'CLIENTE']), wrap(async (q, s) => {
+  const today = V.today();
+  const items = [];
+
+  if (q.user.role === 'SUPERADMIN') {
+    const { rows: pendingStores } = await db.query(
+      `SELECT id, nombre_comercial AS nombre, giro FROM stores WHERE status = 'PENDING' ORDER BY id DESC LIMIT 10`
+    );
+    if (pendingStores.length) {
+      const latest = pendingStores[0];
+      items.push({
+        id: `sa-pending-stores-${pendingStores.length}-${latest.id}`,
+        severity: 'warning',
+        title: `${pendingStores.length} solicitud${pendingStores.length === 1 ? '' : 'es'} de comercio por aprobar`,
+        detail: `${latest.nombre} (${latest.giro}) espera revisión en el Panel general.`,
+        href: '/superadmin/comercios',
+      });
+    }
+
+    const { rows: overdue } = await db.query(
+      `SELECT i.id, i.due_date AS "dueDate", (i.capital - i.paid_capital) AS "saldoCapital",
+         c.nombre AS cliente, c.moneda, st.nombre_comercial AS comercio
+       FROM installments i
+       JOIN sales sa ON sa.id = i.sale_id
+       JOIN customers c ON c.id = sa.customer_id
+       JOIN stores st ON st.id = sa.store_id
+       WHERE (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+         AND i.due_date < $1
+       ORDER BY i.due_date ASC
+       LIMIT 5`,
+      [today]
+    );
+    if (overdue.length) {
+      const first = overdue[0];
+      items.push({
+        id: `sa-overdue-${overdue.length}-${first.id}`,
+        severity: 'danger',
+        title: `${overdue.length} cuota${overdue.length === 1 ? '' : 's'} vencida${overdue.length === 1 ? '' : 's'} con mora`,
+        detail: `${first.comercio} · ${first.cliente} (venc. ${first.dueDate})`,
+        href: '/superadmin/actividad',
+      });
+    }
+
+    const { rows: pendingRows } = await db.query(
+      `SELECT COUNT(*) AS n
+       FROM users u JOIN stores st ON st.id = u.store_id
+       WHERE u.role = 'CLIENTE' AND u.active = TRUE AND st.status = 'ACTIVE' AND u.password_hash IS NULL`
+    );
+    const pendingN = Number(pendingRows[0]?.n || 0);
+    if (pendingN > 0) {
+      items.push({
+        id: `sa-pending-${pendingN}`,
+        severity: 'warning',
+        title: `${pendingN} cliente${pendingN === 1 ? '' : 's'} sin clave activada`,
+        detail: 'Pendientes de usar su enlace de activación en el portal.',
+        href: '/superadmin/actividad',
+      });
+    }
+
+    const { rows: disabledRows } = await db.query(
+      `SELECT COUNT(*) AS n FROM stores WHERE status = 'DISABLED'`
+    );
+    const disabledN = Number(disabledRows[0]?.n || 0);
+    if (disabledN > 0) {
+      items.push({
+        id: `sa-disabled-${disabledN}`,
+        severity: 'info',
+        title: `${disabledN} comercio${disabledN === 1 ? '' : 's'} inactivo${disabledN === 1 ? '' : 's'}`,
+        detail: 'Revisa accesos suspendidos en el Panel general.',
+        href: '/superadmin/comercios',
+      });
+    }
+
+    const { rows: storeCountRows } = await db.query(`SELECT COUNT(*) AS n FROM stores WHERE status = 'ACTIVE'`);
+    items.push({
+      id: `sa-health-${storeCountRows[0]?.n || 0}`,
+      severity: 'success',
+      title: `${storeCountRows[0]?.n || 0} comercios operativos hoy`,
+      detail: 'Plataforma Fiado funcionando con normalidad.',
+      href: '/superadmin/estadisticas',
+    });
+  } else if (q.user.role === 'ADMIN') {
+    const { rows: overdue } = await db.query(
+      `SELECT i.id, i.due_date AS "dueDate", c.nombre AS cliente
+       FROM installments i
+       JOIN sales sa ON sa.id = i.sale_id
+       JOIN customers c ON c.id = sa.customer_id
+       WHERE sa.store_id = $1
+         AND (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+         AND i.due_date < $2
+       ORDER BY i.due_date ASC
+       LIMIT 5`,
+      [q.user.storeId, today]
+    );
+    if (overdue.length) {
+      items.push({
+        id: `ad-overdue-${overdue.length}-${overdue[0].id}`,
+        severity: 'danger',
+        title: `${overdue.length} cuota${overdue.length === 1 ? '' : 's'} vencida${overdue.length === 1 ? '' : 's'} en tu negocio`,
+        detail: `${overdue[0].cliente} · venció el ${overdue[0].dueDate}`,
+        href: '/estado-cuenta',
+      });
+    }
+
+    const { rows: pending } = await db.query(
+      `SELECT COUNT(*) AS n FROM customers c JOIN users u ON u.id = c.user_id
+       WHERE c.store_id = $1 AND c.activo = TRUE AND u.password_hash IS NULL`,
+      [q.user.storeId]
+    );
+    const pn = Number(pending[0]?.n || 0);
+    if (pn > 0) {
+      items.push({
+        id: `ad-pending-${pn}`,
+        severity: 'warning',
+        title: `${pn} cliente${pn === 1 ? '' : 's'} aún no activa${pn === 1 ? '' : 'n'} su portal`,
+        detail: 'Puedes reenviar el enlace desde la lista de clientes.',
+        href: '/admin/clientes',
+      });
+    }
+
+    if (!items.length) {
+      items.push({
+        id: 'ad-ok',
+        severity: 'success',
+        title: 'Tu cartera está al día',
+        detail: 'No tienes cuotas vencidas ni alertas pendientes.',
+        href: '/estado-cuenta',
+      });
+    }
+  } else {
+    const { rows: overdue } = await db.query(
+      `SELECT i.id, i.due_date AS "dueDate"
+       FROM installments i JOIN sales sa ON sa.id = i.sale_id
+       WHERE sa.customer_id = $1
+         AND (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+         AND i.due_date < $2
+       ORDER BY i.due_date ASC
+       LIMIT 5`,
+      [q.user.customerId, today]
+    );
+    if (overdue.length) {
+      items.push({
+        id: `cl-overdue-${overdue.length}-${overdue[0].id}`,
+        severity: 'danger',
+        title: `Tienes ${overdue.length} cuota${overdue.length === 1 ? '' : 's'} vencida${overdue.length === 1 ? '' : 's'}`,
+        detail: `Vencimiento más antiguo: ${overdue[0].dueDate}. Revisa tu estado de cuenta.`,
+        href: '/estado-cuenta',
+      });
+    } else {
+      items.push({
+        id: 'cl-ok',
+        severity: 'success',
+        title: 'Tu crédito está al día',
+        detail: 'No registras cuotas vencidas a la fecha.',
+        href: '/estado-cuenta',
+      });
+    }
+  }
+
+  const unreadCount = items.filter(i => i.severity === 'danger' || i.severity === 'warning').length;
+  s.json({ unreadCount, items });
 }));
 
 r.get('/platform/stores', auth(['SUPERADMIN']), wrap(async (q, s) => {
   const { rows } = await db.query(
     `SELECT s.id, s.nombre_comercial, s.giro, s.tipo_documento, s.documento,
-       s.owner_dni, s.contact_email, s.status, u.email, u.active, COUNT(DISTINCT c.id) AS clientes
+       s.owner_dni, s.owner_name, s.telefono, s.direccion, s.contact_email, s.status, u.email, u.active,
+       COUNT(DISTINCT c.id) AS clientes
      FROM stores s
      LEFT JOIN users u ON u.store_id = s.id AND u.role = 'ADMIN'
      LEFT JOIN customers c ON c.store_id = s.id
-     GROUP BY s.id, s.nombre_comercial, s.giro, s.tipo_documento, s.documento, s.owner_dni, s.contact_email, s.status, u.email, u.active
-     ORDER BY s.nombre_comercial`
+     GROUP BY s.id, s.nombre_comercial, s.giro, s.tipo_documento, s.documento, s.owner_dni, s.owner_name, s.telefono, s.direccion, s.contact_email, s.status, u.email, u.active
+     ORDER BY CASE WHEN s.status = 'PENDING' THEN 0 ELSE 1 END, s.nombre_comercial`
   );
   s.json(rows);
 }));
 
 r.post('/platform/stores', auth(['SUPERADMIN']), wrap(async (q, s) => {
-  const result = await createStoreAccount(q.body);
+  const result = await createStoreAccount(q.body, 'ACTIVE');
   s.status(201).json({
     id: result.storeId,
     userId: result.userId,
@@ -71,15 +274,46 @@ r.post('/platform/stores', auth(['SUPERADMIN']), wrap(async (q, s) => {
   });
 }));
 
+r.post('/platform/stores/:id/approve', auth(['SUPERADMIN']), wrap(async (q, s) => {
+  const storeId = id(q.params.id);
+  const { rows } = await db.query('SELECT id, nombre_comercial, status FROM stores WHERE id = $1', [storeId]);
+  const store = rows[0];
+  if (!store) throw new V.HttpError(404, 'Comercio no encontrado');
+  await db.tx(async c => {
+    await c.query(`UPDATE stores SET status = 'ACTIVE' WHERE id = $1`, [storeId]);
+    await c.query(`UPDATE users SET active = TRUE WHERE store_id = $1 AND role = 'ADMIN'`, [storeId]);
+  });
+  s.json({ ok: true, id: storeId, nombre: store.nombre_comercial, status: 'ACTIVE' });
+}));
+
+r.post('/platform/stores/:id/deny', auth(['SUPERADMIN']), wrap(async (q, s) => {
+  const storeId = id(q.params.id);
+  const { rows } = await db.query('SELECT id, nombre_comercial, status FROM stores WHERE id = $1', [storeId]);
+  const store = rows[0];
+  if (!store) throw new V.HttpError(404, 'Solicitud no encontrada');
+  if (store.status !== 'PENDING') {
+    throw new V.HttpError(409, 'Solo se pueden denegar solicitudes en estado pendiente');
+  }
+  await db.tx(async c => {
+    await c.query('DELETE FROM password_tokens WHERE user_id IN (SELECT id FROM users WHERE store_id = $1)', [storeId]);
+    await c.query('DELETE FROM customers WHERE store_id = $1', [storeId]);
+    await c.query('DELETE FROM products WHERE store_id = $1', [storeId]);
+    await c.query('DELETE FROM users WHERE store_id = $1', [storeId]);
+    await c.query('DELETE FROM stores WHERE id = $1', [storeId]);
+  });
+  s.json({ ok: true, id: storeId, nombre: store.nombre_comercial });
+}));
+
 r.post('/platform/stores/:id/assume', auth(['SUPERADMIN']), wrap(async (q, s) => {
   const storeId = id(q.params.id);
   const { rows } = await db.query(
-    `SELECT s.tipo_documento, u.id FROM stores s
+    `SELECT s.tipo_documento, s.status, u.id FROM stores s
      JOIN users u ON u.store_id = s.id AND u.role = 'ADMIN' WHERE s.id = $1`,
     [storeId]
   );
   const account = rows[0];
   if (!account) throw new V.HttpError(404, 'Negocio sin cuenta de acceso');
+  if (account.status === 'PENDING') throw new V.HttpError(409, 'Aprueba primero esta solicitud antes de abrir su panel');
   const token = jwt.sign({
     id: q.user.id, storeAdminId: account.id, storeId, role: 'ADMIN', platformAdmin: true, tipoDocumento: account.tipo_documento,
   }, config.jwtSecret, { expiresIn: '1h', algorithm: 'HS256' });
@@ -88,19 +322,185 @@ r.post('/platform/stores/:id/assume', auth(['SUPERADMIN']), wrap(async (q, s) =>
 
 r.get('/platform/accounts', auth(['SUPERADMIN']), wrap(async (q, s) => {
   const { rows } = await db.query(
-    `SELECT u.id, u.store_id, s.id AS "storeId",
+    `SELECT u.id, u.store_id, s.id AS "storeId", c.id AS "customerId",
        COALESCE(c.nombre, s.nombre_comercial) AS nombre, s.nombre_comercial AS comercio,
        CASE WHEN u.role = 'CLIENTE' THEN 'DNI' ELSE s.tipo_documento END AS tipo_documento,
        CASE WHEN u.role = 'CLIENTE' THEN c.dni ELSE s.documento END AS documento,
-       s.owner_dni, s.giro, u.email, u.role, u.active, s.status AS comercio_estado,
+       s.owner_dni, s.owner_name, s.giro, s.contact_email,
+       CASE WHEN u.role = 'CLIENTE' THEN COALESCE(NULLIF(c.email, ''), u.email) ELSE u.email END AS email,
+       u.role, u.active, s.status AS comercio_estado,
        (u.password_hash IS NOT NULL) AS "accesoActivo",
-       (SELECT COUNT(*) FROM customers customer_count WHERE customer_count.store_id = s.id) AS clientes
+       CASE WHEN u.role = 'CLIENTE' THEN c.telefono ELSE s.telefono END AS telefono,
+       CASE WHEN u.role = 'CLIENTE' THEN c.direccion ELSE s.direccion END AS direccion,
+       c.lmc, c.moneda, c.dia_corte, c.dia_pago,
+       c.tipo_tasa, c.capitalizacion, c.tasa, c.tipo_tasa_mora, c.tasa_mora, c.plazo_max,
+       COALESCE(c_used.capital_usado, 0) AS "creditoUsado",
+       CASE WHEN c.id IS NOT NULL THEN GREATEST(c.lmc - COALESCE(c_used.capital_usado, 0), 0) ELSE NULL END AS disponible,
+       (SELECT COUNT(*) FROM customers cc WHERE cc.store_id = s.id) AS clientes,
+       (SELECT COUNT(*) FROM products pp WHERE pp.store_id = s.id) AS productos,
+       CASE WHEN u.role = 'CLIENTE'
+         THEN (SELECT COUNT(*) FROM sales sa WHERE sa.customer_id = c.id)
+         ELSE (SELECT COUNT(*) FROM sales sa WHERE sa.store_id = s.id)
+       END AS ventas,
+       CASE WHEN u.role = 'CLIENTE'
+         THEN (SELECT COUNT(*) FROM payments py WHERE py.customer_id = c.id)
+         ELSE (SELECT COUNT(*) FROM payments py JOIN customers cc2 ON cc2.id = py.customer_id WHERE cc2.store_id = s.id)
+       END AS pagos
      FROM users u
      JOIN stores s ON s.id = u.store_id
      LEFT JOIN customers c ON c.user_id = u.id
-     ORDER BY s.nombre_comercial`
+     LEFT JOIN (
+       SELECT sa.customer_id, SUM(i.capital - i.paid_capital) AS capital_usado
+       FROM sales sa JOIN installments i ON i.sale_id = sa.id
+       GROUP BY sa.customer_id
+     ) c_used ON c_used.customer_id = c.id
+     ORDER BY CASE WHEN s.status = 'PENDING' AND u.role = 'ADMIN' THEN 0 ELSE 1 END, s.nombre_comercial, COALESCE(c.nombre, s.nombre_comercial)`
   );
   s.json(rows);
+}));
+
+r.get('/platform/stats', auth(['SUPERADMIN']), wrap(async (q, s) => {
+  const today = V.today();
+
+  const { rows: sumRows } = await db.query(
+    `SELECT
+       (SELECT COUNT(*) FROM stores) AS "comerciosTotal",
+       (SELECT COUNT(*) FROM stores WHERE status = 'ACTIVE') AS "comerciosActivos",
+       (SELECT COUNT(*) FROM stores WHERE status = 'PENDING') AS "comerciosPendientes",
+       (SELECT COUNT(*) FROM stores WHERE status = 'DISABLED') AS "comerciosDesactivados",
+       (SELECT COUNT(*) FROM stores WHERE tipo_documento = 'RUC') AS "comerciosRuc",
+       (SELECT COUNT(*) FROM stores WHERE tipo_documento = 'DNI') AS "comerciosDni",
+       (SELECT COUNT(*) FROM customers) AS "clientesTotal",
+       (SELECT COUNT(*) FROM customers WHERE activo = TRUE) AS "clientesActivos",
+       (SELECT COUNT(*) FROM users WHERE role = 'CLIENTE' AND password_hash IS NOT NULL) AS "clientesConAcceso",
+       (SELECT COUNT(*) FROM users WHERE role = 'CLIENTE' AND password_hash IS NULL) AS "clientesSinClave",
+       (SELECT COUNT(*) FROM products) AS "productosTotal",
+       (SELECT COUNT(*) FROM sales) AS "ventasTotal",
+       (SELECT COUNT(*) FROM payments) AS "pagosTotal"`
+  );
+
+  const { rows: portfolio } = await db.query(
+    `SELECT c.moneda,
+       COUNT(DISTINCT c.id) AS clientes,
+       COALESCE(SUM(c.lmc), 0) AS "lmcTotal",
+       COALESCE((
+         SELECT SUM(GREATEST(i.capital - i.paid_capital, 0))
+         FROM installments i JOIN sales sa ON sa.id = i.sale_id JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda
+       ), 0) AS "capitalPendiente",
+       COALESCE((
+         SELECT SUM(GREATEST(i.interes - i.paid_interes, 0))
+         FROM installments i JOIN sales sa ON sa.id = i.sale_id JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda
+       ), 0) AS "interesPendiente",
+       COALESCE((
+         SELECT COUNT(*)
+         FROM installments i JOIN sales sa ON sa.id = i.sale_id JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda AND (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+       ), 0) AS "cuotasPendientes",
+       COALESCE((
+         SELECT COUNT(*)
+         FROM installments i JOIN sales sa ON sa.id = i.sale_id JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda
+           AND (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+           AND i.due_date < $1
+       ), 0) AS "cuotasVencidas",
+       COALESCE((
+         SELECT SUM(GREATEST(i.capital - i.paid_capital, 0) + GREATEST(i.interes - i.paid_interes, 0))
+         FROM installments i JOIN sales sa ON sa.id = i.sale_id JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda
+           AND (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+           AND i.due_date < $1
+       ), 0) AS "montoVencido",
+       COALESCE((
+         SELECT SUM(sa.monto)
+         FROM sales sa JOIN customers c2 ON c2.id = sa.customer_id
+         WHERE c2.moneda = c.moneda
+       ), 0) AS "totalVentas",
+       COALESCE((
+         SELECT SUM(py.monto)
+         FROM payments py JOIN customers c2 ON c2.id = py.customer_id
+         WHERE c2.moneda = c.moneda
+       ), 0) AS "totalPagado"
+     FROM customers c
+     GROUP BY c.moneda
+     ORDER BY c.moneda`,
+    [today]
+  );
+
+  const { rows: byGiro } = await db.query(
+    `SELECT st.giro,
+       COUNT(DISTINCT st.id) AS comercios,
+       COUNT(DISTINCT c.id) AS clientes,
+       COUNT(DISTINCT sa.id) AS ventas
+     FROM stores st
+     LEFT JOIN customers c ON c.store_id = st.id
+     LEFT JOIN sales sa ON sa.store_id = st.id
+     GROUP BY st.giro
+     ORDER BY comercios DESC, clientes DESC, st.giro ASC`
+  );
+
+  const { rows: topStores } = await db.query(
+    `SELECT st.id, st.nombre_comercial AS nombre, st.giro, st.tipo_documento AS "tipoDocumento",
+       st.documento, st.status,
+       (SELECT COUNT(*) FROM customers c WHERE c.store_id = st.id) AS clientes,
+       (SELECT COUNT(*) FROM products p WHERE p.store_id = st.id) AS productos,
+       (SELECT COUNT(*) FROM sales sa WHERE sa.store_id = st.id) AS ventas,
+       (SELECT COUNT(*) FROM payments py JOIN customers c2 ON c2.id = py.customer_id WHERE c2.store_id = st.id) AS pagos
+     FROM stores st
+     ORDER BY clientes DESC, ventas DESC, st.nombre_comercial ASC
+     LIMIT 10`
+  );
+
+  const { rows: overdueItems } = await db.query(
+    `SELECT i.id AS "installmentId", sa.id AS "saleId", i.n AS cuota, i.due_date AS "dueDate",
+       ($1::date - i.due_date) AS "diasAtraso",
+       GREATEST(i.capital - i.paid_capital, 0) AS "saldoCapital",
+       GREATEST(i.interes - i.paid_interes, 0) AS "saldoInteres",
+       c.nombre AS cliente, c.dni, c.moneda,
+       st.nombre_comercial AS comercio, st.id AS "storeId"
+     FROM installments i
+     JOIN sales sa ON sa.id = i.sale_id
+     JOIN customers c ON c.id = sa.customer_id
+     JOIN stores st ON st.id = sa.store_id
+     WHERE (i.capital - i.paid_capital > 0.005 OR i.interes - i.paid_interes > 0.005)
+       AND i.due_date < $1
+     ORDER BY i.due_date ASC
+     LIMIT 20`,
+    [today]
+  );
+
+  const { rows: pendingAccessClients } = await db.query(
+    `SELECT c.id, c.nombre, c.dni, c.moneda, c.lmc, st.nombre_comercial AS comercio, st.id AS "storeId"
+     FROM customers c
+     JOIN users u ON u.id = c.user_id
+     JOIN stores st ON st.id = c.store_id
+     WHERE u.role = 'CLIENTE' AND u.active = TRUE AND st.status = 'ACTIVE' AND u.password_hash IS NULL
+     ORDER BY st.nombre_comercial, c.nombre
+     LIMIT 20`
+  );
+
+  const { rows: recentSales } = await db.query(
+    `SELECT sa.id, sa.fecha_compra AS "fechaCompra", sa.cantidad, sa.monto, sa.plazo,
+       c.nombre AS cliente, c.moneda, st.nombre_comercial AS comercio, p.nombre AS producto
+     FROM sales sa
+     JOIN customers c ON c.id = sa.customer_id
+     JOIN stores st ON st.id = sa.store_id
+     JOIN products p ON p.id = sa.product_id
+     ORDER BY sa.id DESC
+     LIMIT 15`
+  );
+
+  s.json({
+    fechaReferencia: today,
+    summary: sumRows[0],
+    portfolio,
+    byGiro,
+    topStores,
+    overdueItems,
+    pendingAccessClients,
+    recentSales,
+  });
 }));
 
 r.patch('/platform/accounts/:id', auth(['SUPERADMIN']), wrap(async (q, s) => {
@@ -245,9 +645,10 @@ r.post('/customers', ADMIN, wrap(async (q, s) => {
   if (existRows[0]) throw new V.HttpError(409, 'Ya existe un cliente de esta tienda con ese DNI');
 
   const out = await db.tx(async c => {
+    const userEmail = await buildClientUserEmail(c, nombre, correo, q.user.storeId);
     const { rows: uRows } = await c.query(
       `INSERT INTO users (store_id, email, password_hash, role) VALUES ($1, $2, NULL, 'CLIENTE') RETURNING id`,
-      [q.user.storeId, `${dni}.${q.user.storeId}@cliente.local`]
+      [q.user.storeId, userEmail]
     );
     const userId = uRows[0].id;
     const { rows: kRows } = await c.query(
